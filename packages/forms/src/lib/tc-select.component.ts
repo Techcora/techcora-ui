@@ -13,6 +13,13 @@ import { CommonModule } from '@angular/common';
 import { FormsModule, ControlValueAccessor, NG_VALUE_ACCESSOR } from '@angular/forms';
 import { TcSelectOption } from './tc-forms.types';
 
+/** Typed keys further apart than this start a new search. */
+const TYPEAHEAD_RESET_MS = 600;
+/** The list's max height (15rem); with less room than this below, a floating list opens upward. */
+const FLOATING_MIN_ROOM_PX = 240;
+/** Space between the trigger and a floating list, as the 0.25rem of the in-place list. */
+const FLOATING_GAP_PX = 4;
+
 @Component({
   selector: 'tc-select',
   standalone: true,
@@ -46,6 +53,9 @@ import { TcSelectOption } from './tc-forms.types';
           [attr.aria-haspopup]="'listbox'"
           [attr.aria-expanded]="isOpen()"
           [attr.aria-labelledby]="label ? selectId + '-label' : null"
+          [attr.aria-label]="!label && ariaLabel ? ariaLabel : null"
+          [attr.aria-controls]="isOpen() ? selectId + '-listbox' : null"
+          [attr.aria-activedescendant]="isOpen() && focusedIndex >= 0 ? selectId + '-opt-' + focusedIndex : null"
           (click)="toggle()"
           (keydown)="onTriggerKeydown($event)"
         >
@@ -61,11 +71,19 @@ import { TcSelectOption } from './tc-forms.types';
           <div
             class="tc-select-dropdown"
             role="listbox"
+            [id]="selectId + '-listbox'"
+            [class.tc-select-dropdown-floating]="floatingBox !== null"
+            [style.top.px]="floatingBox?.top ?? null"
+            [style.bottom.px]="floatingBox?.bottom ?? null"
+            [style.left.px]="floatingBox?.left ?? null"
+            [style.width.px]="floatingBox?.width ?? null"
             [attr.aria-labelledby]="label ? selectId + '-label' : null"
+            [attr.aria-label]="!label && ariaLabel ? ariaLabel : null"
           >
             @for (option of options; track option.value; let i = $index) {
               <div
                 class="tc-select-option"
+                [id]="selectId + '-opt-' + i"
                 [class.tc-select-option-selected]="option.value === value"
                 [class.tc-select-option-focused]="i === focusedIndex"
                 [class.tc-select-option-disabled]="option.disabled"
@@ -200,6 +218,14 @@ import { TcSelectOption } from './tc-forms.types';
       box-sizing: border-box;
     }
 
+    /* [floating]: the list is placed over the page, so a scrolling or clipped container
+       (a table that scrolls sideways) cannot cut it off. Position comes from the trigger. */
+    .tc-select-dropdown-floating {
+      position: fixed;
+      right: auto;
+      z-index: 1000;
+    }
+
     .tc-select-option {
       display: flex;
       align-items: center;
@@ -279,6 +305,14 @@ export class TcSelectComponent implements ControlValueAccessor {
   @Input() hint = '';
   @Input() error = '';
   @Input() required = false;
+  /** Accessible name when there is no visible label. */
+  @Input() ariaLabel = '';
+  /**
+   * Place the open list over the page (position: fixed, from the trigger) instead of below the
+   * trigger inside its container. For a select inside a container that scrolls or clips, such as
+   * a table that scrolls sideways. The list closes when the page scrolls or resizes.
+   */
+  @Input() floating = false;
 
   @Output() valueChange = new EventEmitter<string>();
 
@@ -286,6 +320,10 @@ export class TcSelectComponent implements ControlValueAccessor {
   isDisabled = false;
   isOpen = signal(false);
   focusedIndex = -1;
+  /** Where the open list sits when [floating]; null otherwise. */
+  floatingBox: { top: number | null; bottom: number | null; left: number; width: number } | null = null;
+  private typed = '';
+  private typedAt = 0;
 
   onChange: (value: string) => void = () => {};
   onTouched: () => void = () => {};
@@ -311,16 +349,18 @@ export class TcSelectComponent implements ControlValueAccessor {
   }
 
   toggle(): void {
-    if (this.isDisabled) return;
-    this.isOpen.update(v => !v);
     if (this.isOpen()) {
-      const idx = this.options.findIndex(o => o.value === this.value);
-      this.focusedIndex = idx >= 0 ? idx : 0;
+      // As before 0.2.0: closing from the trigger does not mark the field touched.
+      this.isOpen.set(false);
+      this.floatingBox = null;
+    } else {
+      this.open();
     }
   }
 
   open(): void {
     if (this.isDisabled) return;
+    this.floatingBox = this.floating ? this.placeOverPage() : null;
     this.isOpen.set(true);
     const idx = this.options.findIndex(o => o.value === this.value);
     this.focusedIndex = idx >= 0 ? idx : 0;
@@ -329,6 +369,7 @@ export class TcSelectComponent implements ControlValueAccessor {
   close(): void {
     this.isOpen.set(false);
     this.focusedIndex = -1;
+    this.floatingBox = null;
     this.onTouched();
   }
 
@@ -347,7 +388,22 @@ export class TcSelectComponent implements ControlValueAccessor {
     }
   }
 
+  /** A list placed over the page would stay where it was while the page moves under it. */
+  @HostListener('window:scroll', ['$event'])
+  @HostListener('window:resize', ['$event'])
+  onViewportChange(event: Event): void {
+    if (this.floatingBox === null || !this.isOpen()) return;
+    // Scrolling the open list itself is not the page moving.
+    if (event.target instanceof Node && this.elementRef.nativeElement.contains(event.target)) return;
+    this.close();
+  }
+
   onTriggerKeydown(event: KeyboardEvent): void {
+    if (this.isTypeahead(event)) {
+      event.preventDefault();
+      this.jumpToTyped(event.key);
+      return;
+    }
     switch (event.key) {
       case 'ArrowDown':
         event.preventDefault();
@@ -394,6 +450,54 @@ export class TcSelectComponent implements ControlValueAccessor {
         this.close();
         break;
     }
+  }
+
+  /** A printable character with no modifier: the start of a label, as in a native select. */
+  private isTypeahead(event: KeyboardEvent): boolean {
+    return event.key.length === 1 && event.key !== ' ' && !event.ctrlKey && !event.metaKey && !event.altKey;
+  }
+
+  /**
+   * Opens the list and moves to the next option whose label starts with what was typed. Keys
+   * typed within TYPEAHEAD_RESET_MS add to the search ("bra" → "Branch"); a repeated single key
+   * steps through the options starting with it. Nothing is chosen until Enter or a click.
+   */
+  private jumpToTyped(key: string): void {
+    const now = Date.now();
+    this.typed = now - this.typedAt > TYPEAHEAD_RESET_MS ? key : this.typed + key;
+    this.typedAt = now;
+    if (!this.isOpen()) this.open();
+    if (!this.isOpen()) return;
+
+    const query = this.typed.toLowerCase();
+    const sameKeyRepeated = query.length > 1 && [...query].every(c => c === query[0]);
+    const search = sameKeyRepeated ? query[0] : query;
+    const start = search.length === 1 ? this.focusedIndex + 1 : this.focusedIndex;
+    const count = this.options.length;
+    for (let step = 0; step < count; step++) {
+      const index = (((start + step) % count) + count) % count;
+      const option = this.options[index];
+      if (!option.disabled && option.label.toLowerCase().startsWith(search)) {
+        this.focusedIndex = index;
+        return;
+      }
+    }
+  }
+
+  /** Below the trigger, or above it when the room below is short and there is more above. */
+  private placeOverPage(): { top: number | null; bottom: number | null; left: number; width: number } {
+    const trigger: HTMLElement | null = this.elementRef.nativeElement.querySelector('.tc-select-trigger');
+    if (!trigger) return { top: null, bottom: null, left: 0, width: 0 };
+    const box = trigger.getBoundingClientRect();
+    const below = window.innerHeight - box.bottom;
+    const above = box.top;
+    const openUp = below < FLOATING_MIN_ROOM_PX && above > below;
+    return {
+      top: openUp ? null : box.bottom + FLOATING_GAP_PX,
+      bottom: openUp ? window.innerHeight - box.top + FLOATING_GAP_PX : null,
+      left: box.left,
+      width: box.width,
+    };
   }
 
   private moveFocus(direction: 1 | -1): void {
